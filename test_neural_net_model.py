@@ -767,6 +767,100 @@ class TestNeuralNetModel(unittest.TestCase):
         # GradScaler should never be instantiated on CPU
         mock_scaler_cls.assert_not_called()
 
+    def test_clip_gradients_clips_to_max_norm(self):
+        """clip_gradients returns the pre-clip global norm and scales gradients down to max_norm."""
+        layers = [{"linear": {"in_features": 2, "out_features": 2}},
+                  {"linear": {"in_features": 2, "out_features": 2}}]
+        model = NeuralNetworkModel("test-clip", Mapper(layers, {"sgd": {"lr": .01}}))
+        # plant large gradients so clipping definitely engages
+        for p in model.parameters():
+            p.grad = torch.full_like(p, 10.0)
+        pre_clip_norm = math.sqrt(sum(p.grad.norm() ** 2 for p in model.parameters()))
+
+        max_norm = 1.0
+        total_norm = model.clip_gradients(max_norm)
+
+        self.assertIsInstance(total_norm, float)
+        self.assertAlmostEqual(total_norm, pre_clip_norm, places=4)
+        self.assertGreater(total_norm, max_norm)
+        post_clip_norm = math.sqrt(sum(p.grad.norm() ** 2 for p in model.parameters()))
+        self.assertLessEqual(post_clip_norm, max_norm * 1.01)
+
+    def test_clip_gradients_gathers_dtensor_norm(self):
+        """A sharded (DTensor) total norm is materialized into the full global norm."""
+        import neural_net_model as M
+        model = NeuralNetworkModel("test-clip-dt", Mapper(
+            [{"linear": {"in_features": 2, "out_features": 2}}], {"sgd": {}}))
+
+        class FakeDTensor:
+            def full_tensor(self):
+                return torch.tensor(7.5)
+
+        with patch.object(M, "_DTensor", FakeDTensor), \
+             patch("neural_net_model.nn.utils.clip_grad_norm_",
+                   return_value=FakeDTensor()) as mock_clip:
+            total_norm = model.clip_gradients(0.5)
+
+        self.assertEqual(total_norm, 7.5)
+        mock_clip.assert_called_once()
+        # the max_norm ceiling is forwarded to the torch clipping utility
+        self.assertEqual(mock_clip.call_args[0][1], 0.5)
+
+    def test_train_with_grad_clip_records_grad_norm(self):
+        """Training with grad_clip clips gradients and records the global grad norm in progress."""
+        layers = [{"embedding": {"num_embeddings": 8, "embedding_dim": 2}},
+                  {"tanh": {}},
+                  {"linear": {"in_features": 2, "out_features": 8}},
+                  {"softmaxlast": {"dim": -1}}]
+        model = NeuralNetworkModel("test-grad-clip", Mapper(layers, {"sgd": {"lr": .01}}))
+        input_data = [1, 2]
+        target = [2, 3]
+        grad_clip = 1e-3  # tiny ceiling so clipping engages on every epoch
+
+        with patch("neural_net_model.Loader") as MockLoader, \
+             patch.object(NeuralNetworkModel, 'serialize'):
+            mock_loader = MagicMock()
+            MockLoader.return_value = mock_loader
+            mock_loader.next_batch.return_value = tuple(
+                np.array(l, dtype=np.int32) for l in [input_data, target])
+
+            model.train_model("mock_ds", 1, 2, 1, 2, 1, grad_clip)
+
+        self.assertEqual("Trained", model.status.get("code"))
+        self.assertEqual(len(model.progress), 2)
+        for progress in model.progress:
+            self.assertIsInstance(progress["grad_norm"], float)
+            self.assertGreater(progress["grad_norm"], grad_clip)
+        # gradients left by the final epoch are clipped to the global max_norm ceiling
+        post_clip_norm = math.sqrt(sum(p.grad.norm() ** 2
+                                       for p in model.parameters() if p.grad is not None))
+        self.assertLessEqual(post_clip_norm, grad_clip * 1.01)
+
+    def test_train_without_grad_clip_skips_clipping(self):
+        """Without grad_clip, no clipping happens and progress records no grad norm."""
+        layers = [{"embedding": {"num_embeddings": 8, "embedding_dim": 2}},
+                  {"tanh": {}},
+                  {"linear": {"in_features": 2, "out_features": 8}},
+                  {"softmaxlast": {"dim": -1}}]
+        model = NeuralNetworkModel("test-no-clip", Mapper(layers, {"sgd": {"lr": .01}}))
+        input_data = [1, 2]
+        target = [2, 3]
+
+        with patch("neural_net_model.Loader") as MockLoader, \
+             patch.object(NeuralNetworkModel, 'serialize'), \
+             patch("neural_net_model.nn.utils.clip_grad_norm_") as mock_clip:
+            mock_loader = MagicMock()
+            MockLoader.return_value = mock_loader
+            mock_loader.next_batch.return_value = tuple(
+                np.array(l, dtype=np.int32) for l in [input_data, target])
+
+            model.train_model("mock_ds", 1, 1, 1, 2, 1)
+
+        mock_clip.assert_not_called()
+        self.assertEqual("Trained", model.status.get("code"))
+        for progress in model.progress:
+            self.assertIsNone(progress["grad_norm"])
+
     def test_amp_dtype_selection_bfloat16(self):
         """When CUDA supports bf16, bfloat16 is selected and GradScaler is disabled."""
         with patch('neural_net_model.torch.cuda.is_bf16_supported', return_value=True):
@@ -966,6 +1060,71 @@ class TestNeuralNetModel(unittest.TestCase):
             actual_calls = mock_scaler.method_calls
             step_calls = [c for c in actual_calls if c[0] in ('step', 'get_scale', 'update')]
             self.assertEqual([c[0] for c in step_calls], ['step', 'get_scale', 'update'])
+
+    def test_amp_cuda_grad_clip_unscales_before_step(self):
+        """With grad_clip on the float16 AMP path, gradients are unscaled before clipping and stepping."""
+        layers = [{"embedding": {"num_embeddings": 8, "embedding_dim": 2}},
+                  {"tanh": {}},
+                  {"linear": {"in_features": 2, "out_features": 8}},
+                  {"softmaxlast": {"dim": -1}}]
+        model = NeuralNetworkModel("test-clip-unscale", Mapper(layers, {"sgd": {"lr": .01}}))
+        input_data = [1, 2]
+        target = [2, 3]
+
+        mock_device = MagicMock()
+        mock_device.type = 'cuda'
+        mock_param = MagicMock()
+        mock_param.device = mock_device
+
+        original_tensor_to = torch.Tensor.to
+
+        def patched_tensor_to(self_tensor, *args, **kwargs):
+            if args and isinstance(args[0], MagicMock):
+                return self_tensor
+            return original_tensor_to(self_tensor, *args, **kwargs)
+
+        with patch("neural_net_model.Loader") as MockLoader, \
+             patch.object(NeuralNetworkModel, 'serialize'), \
+             patch.object(NeuralNetworkModel, '_record_training_overall_progress'), \
+             patch('neural_net_model.torch.cuda.is_bf16_supported', return_value=False), \
+             patch('neural_net_model.torch.cuda.synchronize'), \
+             patch('neural_net_model.torch.amp.GradScaler') as MockScaler, \
+             patch('neural_net_model.torch.amp.autocast') as MockAutocast, \
+             patch.object(torch.Tensor, 'to', patched_tensor_to):
+            mock_loader = MagicMock()
+            MockLoader.return_value = mock_loader
+            mock_loader.next_batch.return_value = tuple(
+                np.array(l, dtype=np.int32) for l in [input_data, target])
+
+            mock_scaler = MagicMock()
+            MockScaler.return_value = mock_scaler
+            mock_scaled_loss = MagicMock()
+            mock_scaler.scale.return_value = mock_scaled_loss
+            mock_scaler.get_scale.return_value = 256.0
+
+            mock_ctx = MagicMock()
+            MockAutocast.return_value = mock_ctx
+            mock_ctx.__enter__ = MagicMock(return_value=None)
+            mock_ctx.__exit__ = MagicMock(return_value=False)
+
+            original_next = next
+            call_count = [0]
+
+            def patched_next(iterator, *args):
+                call_count[0] += 1
+                if call_count[0] == 1:
+                    return mock_param
+                return original_next(iterator, *args)
+
+            with patch('neural_net_model.next', side_effect=patched_next):
+                model.train_model("mock_ds", 1, 1, 1, 2, 1, 1.0)
+
+            # gradients must be unscaled on the optimizer before clipping/stepping
+            mock_scaler.unscale_.assert_called_once_with(model.optimizer)
+            # Verify ordering: unscale_ -> step -> get_scale -> update
+            tracked = [c[0] for c in mock_scaler.method_calls
+                       if c[0] in ('unscale_', 'step', 'get_scale', 'update')]
+            self.assertEqual(tracked, ['unscale_', 'step', 'get_scale', 'update'])
 
     @patch("neural_net_model.platform.system", return_value="Linux")
     @patch("neural_net_model.os.path.isdir", side_effect=lambda p: p == "/dev/shm")
@@ -1260,6 +1419,21 @@ class TestNeuralNetModel(unittest.TestCase):
 
         # Verify all optimizer state tensors were moved to the actual device of model parameters
         mock_tensor.to.assert_called_with(next(model.parameters()).device)
+
+    @patch('fsdp.is_dist', return_value=False)
+    @patch('fsdp.master_proc', return_value=True)
+    def test_train_model_on_device_passes_grad_clip(self, mock_master, mock_is_dist):
+        with patch.object(NeuralNetworkModel, 'deserialize') as mock_deser:
+            mock_model = MagicMock(spec=NeuralNetworkModel)
+            mock_model.optimizer = MagicMock()
+            mock_model.optimizer.state = {}
+            mock_deser.return_value = mock_model
+
+            NeuralNetworkModel.train_model_on_device(
+                "test_model", "cpu", "test_dataset", 0, 1, 1, 2, 1, 0.7)
+
+            # grad_clip is forwarded to the training loop
+            mock_model.train_model.assert_called_once_with("test_dataset", 0, 1, 1, 2, 1, 0.7)
 
     @patch('fsdp.use_fsdp', return_value=False)
     @patch('fsdp.is_dist', return_value=True)
