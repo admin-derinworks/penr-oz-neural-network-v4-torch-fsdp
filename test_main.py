@@ -360,6 +360,28 @@ def test_train_endpoint_rejects_non_positive_grad_clip(mock_create_task, mock_de
     assert response.status_code == 422
     mock_create_task.assert_not_called()
 
+def test_train_openapi_schema_documents_grad_clip():
+    """grad_clip is discoverable in the /openapi.json that Swagger UI (/docs) renders.
+
+    Guards the whole chain the docs depend on: the /train/ operation must point at the
+    request model that actually carries grad_clip, and that field must be advertised as
+    an optional number constrained the same way the endpoint validates it.
+    """
+    schema = client.get("/openapi.json").json()
+
+    body_schema = schema["paths"]["/train/"]["put"]["requestBody"]["content"]["application/json"]["schema"]
+    model_name = body_schema["$ref"].rsplit("/", 1)[-1]
+    training_request = schema["components"]["schemas"][model_name]
+    grad_clip = training_request["properties"]["grad_clip"]
+
+    assert grad_clip["type"] == "number"
+    # omitting grad_clip means no clipping, so it must not be advertised as required
+    assert "grad_clip" not in training_request.get("required", [])
+    # the > 0 rule the request model enforces is advertised to callers too
+    assert grad_clip["exclusiveMinimum"] == 0
+    assert grad_clip["description"]
+    assert grad_clip["examples"]
+
 def test_progress_endpoint(mock_deserialized_model):
     mock_deserialized_model.progress = [
         "Some progress"
