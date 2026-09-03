@@ -163,6 +163,23 @@ class NeuralNetworkModel(nn.Module):
         """True when parameters are FSDP2-sharded DTensors."""
         return _DTensor is not None and any(isinstance(p, _DTensor) for p in self.parameters())
 
+    def clip_gradients(self, max_norm: float) -> float:
+        """Clip gradients against the true global norm across all FSDP shards.
+
+        Uses ``torch.nn.utils.clip_grad_norm_``, which under FSDP2 operates on
+        ``DTensor`` gradients: each rank contributes its local shard norm and
+        the reduction yields the global norm over all ranks, so every rank
+        scales its shard by the same factor. Without sharding this is plain
+        single-process clipping. Must be called by every rank (collective).
+        :param max_norm: Maximum allowed global gradient norm.
+        :return: The pre-clip global gradient norm.
+        """
+        total_norm = nn.utils.clip_grad_norm_(self.parameters(), max_norm)
+        if _DTensor is not None and isinstance(total_norm, _DTensor):
+            # Materialize the sharded norm into the full global norm (collective).
+            total_norm = total_norm.full_tensor()
+        return total_norm.item()
+
     def full_state_dicts(self):
         """Full, unsharded (model_state, optimizer_state) as plain CPU tensors.
 
@@ -578,7 +595,8 @@ class NeuralNetworkModel(nn.Module):
 
     @classmethod
     def train_model_on_device(cls, model_id: str, device: str, dataset_id: str, shard: int,
-                              epochs: int, batch_size: int, block_size: int, step_size: int):
+                              epochs: int, batch_size: int, block_size: int, step_size: int,
+                              grad_clip: float | None = None):
         """
         Load the neural network, move to device and train starting at the specified dataset shard.
         :param model_id: Model id
@@ -589,6 +607,7 @@ class NeuralNetworkModel(nn.Module):
         :param batch_size: Batch size for training sample.
         :param block_size: Block size for single training batch entry (or sequence length)
         :param step_size: Number of blocks (or sequences) to process per step
+        :param grad_clip: Optional max global gradient norm to clip gradients to
         """
         if fsdp.is_dist():
             fsdp.reconfig_logging()
@@ -606,13 +625,14 @@ class NeuralNetworkModel(nn.Module):
             for k, v in state.items():
                 if isinstance(v, torch.Tensor):
                     state[k] = v.to(actual_device)
-        model.train_model(dataset_id, shard, epochs, batch_size, block_size, step_size)
+        model.train_model(dataset_id, shard, epochs, batch_size, block_size, step_size, grad_clip)
 
         if fsdp.is_dist():
             log.info(f"Process {fsdp.dist_local_rank()} - cleaning up")
             dist.destroy_process_group()
 
-    def train_model(self, dataset_id: str, shard: int, epochs: int, batch_size: int, block_size: int, step_size: int):
+    def train_model(self, dataset_id: str, shard: int, epochs: int, batch_size: int, block_size: int, step_size: int,
+                    grad_clip: float | None = None):
         """
         Train the neural network using the downloaded training dataset.
         :param dataset_id: Dataset to load
@@ -621,6 +641,8 @@ class NeuralNetworkModel(nn.Module):
         :param batch_size: Batch size for training sample.
         :param block_size: Block size for single training batch entry (or sequence length)
         :param step_size: Number of blocks (or sequences) to process per step
+        :param grad_clip: Optional max global gradient norm; when set, gradients are
+            clipped each epoch against the global norm across all FSDP shards
         """
         # Determine device
         device = next(self.parameters()).device
@@ -732,6 +754,14 @@ class NeuralNetworkModel(nn.Module):
                 raise exc
             if fsdp.use_fsdp(device.type):
                 fsdp.dist_all_reduce(cost)
+            # clip gradients against the global norm across all shards (FSDP2-safe)
+            grad_norm = None
+            if grad_clip is not None:
+                if amp_scaler is not None:
+                    # bring gradients to true scale before measuring the norm;
+                    # scaler.step() detects this and skips its own unscale
+                    amp_scaler.unscale_(self.optimizer)
+                grad_norm = self.clip_gradients(grad_clip)
             # optimize parameters (with gradient unscaling if needed)
             if amp_scaler is not None:
                 amp_scaler.step(self.optimizer)
@@ -762,14 +792,16 @@ class NeuralNetworkModel(nn.Module):
                             "durationInSecs": epoch_secs,
                             "speedPerSec": epoch_speed,
                             "cost": progress_cost,
+                            "grad_norm": grad_norm,
                             "weight_upd_ratio": [
                                 _weight_upd_ratio(pw, w)
                                 for pw, w in zip(prev_weights, self._weights)
                             ],
                         })
                 # Log each
+                grad_norm_msg = "" if grad_norm is None else f", Grad Norm: {grad_norm:.4f}"
                 log.info(f"Model {self.model_id}: Training Epoch {epoch + 1}, Cost: {progress_cost:.4f}, "
-                         f"Duration: {epoch_secs:.2f} secs, Speed: {epoch_speed:.2f} tokens/sec")
+                         f"Duration: {epoch_secs:.2f} secs, Speed: {epoch_speed:.2f} tokens/sec{grad_norm_msg}")
 
             # Serialize model while long training intervals
             if long_training: # pragma: no cover

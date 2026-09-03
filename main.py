@@ -154,6 +154,13 @@ class TrainingRequest(ModelOnDeviceRequest, DatasetRequest):
         examples=[2],
         description="The number of blocks (or sequences) to process per training accumulation step"
     )
+    grad_clip: float | None = Field(
+        None,
+        gt=0,
+        examples=[1.0],
+        description="Optional max global gradient norm; when set, gradients are clipped each epoch "
+                    "against the global norm computed across all FSDP shards (default: no clipping)"
+    )
 
 class EvaluateRequest(TrainingRequest):
     target_dataset_id: str | None = Field(
@@ -460,7 +467,8 @@ async def train_model(body: TrainingRequest = Body(...)):
         async with lock:
             fsdp_launch_proc = mp.Process(target=fsdp.launch_single_node, args=(
                 model_id, device, NeuralNetworkModel.train_model_on_device, model_id, device,
-                body.dataset_id, body.shard, body.epochs, body.batch_size, body.block_size, body.step_size))
+                body.dataset_id, body.shard, body.epochs, body.batch_size, body.block_size, body.step_size,
+                body.grad_clip))
             fsdp_launch_proc.start()
             log.info(f"Waiting for distributed training process for model {model_id} to complete...")
             await run_in_threadpool(fsdp_launch_proc.join)

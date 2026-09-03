@@ -308,6 +308,80 @@ def test_train_endpoint_with_gzip(mock_create_task, mock_deserialized_model):
     assert response.json() == {"message": "Training for model test started asynchronously."}
     mock_create_task.assert_called_once()
 
+@patch("main.create_task")
+def test_train_endpoint_passes_grad_clip_to_launch(mock_create_task, mock_deserialized_model):
+    # Capture the background coroutine instead of scheduling it
+    captured = {}
+    mock_create_task.side_effect = lambda coro: captured.update(coro=coro)
+    payload = {
+        "model_id": "test",
+        "dataset_id": "mock_ds",
+        "shard": 1,
+        "epochs": 2,
+        "batch_size": 1,
+        "block_size": 3,
+        "step_size": 2,
+        "grad_clip": 1.0,
+    }
+
+    response = client.put("/train/", json=payload)
+
+    assert response.status_code == 202
+
+    async def fake_run_in_threadpool(fn, *args, **kwargs):
+        return None
+
+    with patch("main.mp.Process") as mock_process_cls, \
+         patch("main.run_in_threadpool", side_effect=fake_run_in_threadpool):
+        mock_process_cls.return_value = MagicMock()
+        asyncio.run(captured["coro"])
+
+    # The training worker args end with the grad_clip value from the request
+    launch_args = mock_process_cls.call_args.kwargs["args"]
+    assert launch_args[-1] == 1.0
+    assert launch_args[-6:-1] == (1, 2, 1, 3, 2)
+
+@patch("main.create_task")
+def test_train_endpoint_rejects_non_positive_grad_clip(mock_create_task, mock_deserialized_model):
+    mock_create_task.side_effect = lambda coro: coro.close()
+    payload = {
+        "model_id": "test",
+        "dataset_id": "mock_ds",
+        "shard": 1,
+        "epochs": 2,
+        "batch_size": 1,
+        "block_size": 3,
+        "step_size": 2,
+        "grad_clip": 0,
+    }
+
+    response = client.put("/train/", json=payload)
+
+    assert response.status_code == 422
+    mock_create_task.assert_not_called()
+
+def test_train_openapi_schema_documents_grad_clip():
+    """grad_clip is discoverable in the /openapi.json that Swagger UI (/docs) renders.
+
+    Guards the whole chain the docs depend on: the /train/ operation must point at the
+    request model that actually carries grad_clip, and that field must be advertised as
+    an optional number constrained the same way the endpoint validates it.
+    """
+    schema = client.get("/openapi.json").json()
+
+    body_schema = schema["paths"]["/train/"]["put"]["requestBody"]["content"]["application/json"]["schema"]
+    model_name = body_schema["$ref"].rsplit("/", 1)[-1]
+    training_request = schema["components"]["schemas"][model_name]
+    grad_clip = training_request["properties"]["grad_clip"]
+
+    assert grad_clip["type"] == "number"
+    # omitting grad_clip means no clipping, so it must not be advertised as required
+    assert "grad_clip" not in training_request.get("required", [])
+    # the > 0 rule the request model enforces is advertised to callers too
+    assert grad_clip["exclusiveMinimum"] == 0
+    assert grad_clip["description"]
+    assert grad_clip["examples"]
+
 def test_progress_endpoint(mock_deserialized_model):
     mock_deserialized_model.progress = [
         "Some progress"
